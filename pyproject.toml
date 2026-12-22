@@ -1,0 +1,17 @@
+[project]
+name = "pdf-to-chatbot-kit"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+authors = [
+    { name = "Mayank Manjhi", email = "Mayank.manjhi7@gmail.com" }
+]
+requires-python = ">=3.13"
+dependencies = []
+
+[project.scripts]
+pdf-to-chatbot-kit = "pdf_to_chatbot_kit:main"
+
+[build-system]
+requires = ["uv_build>=0.12.2,<0.13.0"]
+build-backend = "uv_build"
