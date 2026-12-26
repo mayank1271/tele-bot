@@ -1,28 +1,34 @@
 import os
 import tempfile
 from pathlib import Path
+
 import streamlit as st
 from dotenv import load_dotenv
 
+from core.llm_client import generate_text
 from core.pdf_processor import (
-    extract_and_chunk_document,
     MAX_PDF_BYTES,
     SUPPORTED_DOCUMENT_EXTENSIONS,
+    extract_and_chunk_document,
 )
 from core.vector_store import ChromaRAGStore
-from core.qa_generator import generate_qa_jsonl
-from core.llm_client import generate_text
-
-load_dotenv(override=True)
 
 st.set_page_config(page_title="PDF-to-Chatbot Kit", page_icon="🤖", layout="wide")
-st.title("PDF-to-Chatbot Kit (RAG + Fine-Tune JSONL + Telegram)")
 
-store = ChromaRAGStore()
+PROJECT_DIR = Path(__file__).resolve().parent
+load_dotenv(dotenv_path=PROJECT_DIR / ".env", override=True)
 
-tab1, tab2, tab3 = st.tabs(["1. Upload PDF & ChromaDB", "2. Generate Fine-Tune JSONL", "3. Chat & Test RAG"])
 
-with tab1:
+@st.cache_resource(max_entries=1)
+def _get_vector_store() -> ChromaRAGStore:
+    return ChromaRAGStore()
+
+
+st.title("PDF-to-Chatbot Kit (RAG + Telegram)")
+store = _get_vector_store()
+upload_tab, chat_tab = st.tabs(["1. Upload & Index", "2. RAG Chat"])
+
+with upload_tab:
     st.subheader("Upload documents (100 MB total)")
     st.caption(f"Current ChromaDB chunks indexed: **{store.count()}**")
     uploaded = st.file_uploader(
@@ -30,17 +36,24 @@ with tab1:
         type=sorted(extension.lstrip(".") for extension in SUPPORTED_DOCUMENT_EXTENSIONS),
         accept_multiple_files=True,
     )
-    col1, col2 = st.columns(2)
-    chunk_size = col1.number_input("Chunk Size", min_value=300, max_value=2000, value=900, step=100)
-    chunk_overlap = col2.number_input("Chunk Overlap", min_value=0, max_value=500, value=150, step=25)
+    chunk_col, overlap_col = st.columns(2)
+    chunk_size = chunk_col.number_input(
+        "Chunk size", min_value=300, max_value=2000, value=900, step=100
+    )
+    chunk_overlap = overlap_col.number_input(
+        "Chunk overlap", min_value=0, max_value=500, value=150, step=25
+    )
 
     if uploaded:
         total_size = sum(file.size for file in uploaded)
-        st.caption(f"Selected: **{len(uploaded)} file(s)**, **{total_size / (1024 * 1024):.2f} MB**")
+        st.caption(
+            f"Selected: **{len(uploaded)} file(s)**, "
+            f"**{total_size / (1024 * 1024):.2f} MB**"
+        )
 
         if total_size > MAX_PDF_BYTES:
             st.error("The selected files exceed the combined 100 MB limit.")
-        elif st.button("Extract & Index into ChromaDB", type="primary"):
+        elif st.button("Extract & index into ChromaDB", type="primary"):
             all_chunks = []
             temp_paths = []
             processed_names = []
@@ -58,7 +71,8 @@ with tab1:
                         remaining_files = total_files - file_index + 1
                         parsing_progress.progress(
                             (file_index - 1) / total_files,
-                            text=f"Parsing file {file_index} of {total_files}; {remaining_files} remaining",
+                            text=f"Parsing file {file_index} of {total_files}; "
+                            f"{remaining_files} remaining",
                         )
                         suffix = Path(uploaded_file.name).suffix.lower() or ".txt"
                         with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
@@ -91,7 +105,8 @@ with tab1:
                         )
                         indexing_progress = st.progress(
                             0,
-                            text=f"Indexed 0 of {len(all_chunks)} chunks; {len(all_chunks)} remaining",
+                            text=f"Indexed 0 of {len(all_chunks)} chunks; "
+                            f"{len(all_chunks)} remaining",
                         )
 
                         def update_indexing_progress(completed: int, total: int) -> None:
@@ -129,7 +144,6 @@ with tab1:
                             state="error",
                         )
 
-                st.session_state["chunks"] = all_chunks
                 if processed_names:
                     st.success(
                         f"Indexed {added} chunks from {len(processed_names)} file(s): "
@@ -144,77 +158,42 @@ with tab1:
                 for temp_path in temp_paths:
                     Path(temp_path).unlink(missing_ok=True)
 
-with tab2:
-    st.subheader("Synthetic Q&A JSONL for Open-Source Fine-Tuning")
-    chunks = st.session_state.get("chunks", [])
-    if not chunks:
-        st.info("Upload and index a PDF in Tab 1 first (or export from your current session).")
-    else:
-        c1, c2 = st.columns(2)
-        pairs_per_chunk = c1.slider("Q&A Pairs per Chunk", 1, 5, 2)
-        max_available_chunks = min(len(chunks), 200)
-        if max_available_chunks == 1:
-            c2.caption("Max Chunks to Process")
-            max_chunks = 1
-        else:
-            max_chunks = c2.slider(
-                "Max Chunks to Process",
-                1,
-                max_available_chunks,
-                min(len(chunks), 20),
-            )
-        max_workers = st.slider(
-            "Concurrent LLM requests",
-            min_value=1,
-            max_value=8,
-            value=1,
-            key="llm_concurrency",
-            help="Start at 1 to reduce rate-limit errors. Increase only if your provider allows more concurrent requests.",
-        )
-        out_file = st.text_input("Output JSONL Path", value="./data/finetune_dataset.jsonl")
+with chat_tab:
+    st.subheader("Ask your indexed documents")
+    question = st.text_input("Enter your question", key="chat_question")
+    top_k = st.slider("Retrieved chunks", 1, 8, 4)
 
-        if st.button("Generate JSONL Dataset", type="primary"):
-            progress = st.progress(0, text="Preparing Q&A generation...")
-
-            def update_progress(completed: int, total: int) -> None:
-                progress.progress(completed / total, text=f"Processed {completed} of {total} chunks")
-
-            with st.spinner("Generating instruction-tuning JSONL..."):
-                stats = generate_qa_jsonl(
-                    chunks,
-                    out_file,
-                    pairs_per_chunk=pairs_per_chunk,
-                    max_chunks=max_chunks,
-                    max_workers=max_workers,
-                    progress_callback=update_progress,
-                )
-            st.success(f"Wrote {stats['records_written']} records to {stats['output_path']} (failed batches: {stats['chunks_failed']}).")
-            if stats["errors"]:
-                st.warning("Generation errors:\n\n" + "\n".join(f"- {error}" for error in stats["errors"]))
-            if Path(out_file).exists():
-                st.download_button(
-                    "Download JSONL",
-                    data=Path(out_file).read_bytes(),
-                    file_name=Path(out_file).name,
-                    mime="application/jsonl",
-                )
-
-with tab3:
-    st.subheader("Ask Your PDF Knowledge Base")
-    question = st.text_input("Enter your question")
-    top_k = st.slider("Retrieved Chunks (top_k)", 1, 8, 4)
-
-    if st.button("Ask Chatbot", type="primary") and question.strip():
+    if st.button("Ask with RAG", type="primary") and question.strip():
         matches = store.query(question.strip(), top_k=top_k)
-        context = "\n\n---\n\n".join(
-            f"[Source: {m['metadata'].get('source')} | Page {m['metadata'].get('page')}]\n{m['text']}"
-            for m in matches
-        )
-        prompt = f"Answer using ONLY the context below. If unknown, say you don't know.\n\nContext:\n{context}\n\nQuestion: {question}"
-        with st.spinner("Generating answer..."):
-            answer = generate_text(prompt=prompt, system_prompt="You are a grounded document assistant.", temperature=0.1)
-        st.markdown("### Answer")
-        st.write(answer)
-        with st.expander("Retrieved Sources"):
-            for m in matches:
-                st.write(f"- **{m['metadata'].get('source')}** (Page {m['metadata'].get('page')}): {m['text'][:300]}...")
+        if not matches:
+            st.info("No matching document passages were found.")
+        else:
+            context = "\n\n---\n\n".join(
+                f"[Source: {match['metadata'].get('source')} | "
+                f"Page {match['metadata'].get('page')}]\n{match['text']}"
+                for match in matches
+            )
+            prompt = (
+                "Answer using ONLY the context below. If unknown, say you don't know.\n\n"
+                f"Context:\n{context}\n\nQuestion: {question}"
+            )
+            provider = os.getenv("RAG_LLM_PROVIDER", "groq").strip().lower()
+            if provider not in {"openai", "groq", "ollama"}:
+                st.error("RAG_LLM_PROVIDER must be openai, groq, or ollama.")
+            else:
+                with st.spinner("Searching ChromaDB and generating an answer..."):
+                    answer = generate_text(
+                        prompt=prompt,
+                        system_prompt="You are a grounded document assistant.",
+                        temperature=0.1,
+                        provider_override=provider,
+                    )
+                st.markdown("### Answer")
+                st.write(answer)
+                with st.expander("Retrieved sources"):
+                    for match in matches:
+                        st.write(
+                            f"- **{match['metadata'].get('source')}** "
+                            f"(Page {match['metadata'].get('page')}): "
+                            f"{match['text'][:300]}..."
+                        )

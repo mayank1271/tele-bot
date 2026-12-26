@@ -1,5 +1,4 @@
 import os
-import json
 import random
 import requests
 import time
@@ -175,26 +174,3 @@ def generate_text(
     _raise_for_ollama_status(resp, model)
     data = resp.json()
     return data.get("message", {}).get("content", "").strip()
-
-
-def try_parse_json_array(raw: str):
-    cleaned = raw.strip()
-    if cleaned.startswith("```"):
-        lines = cleaned.splitlines()
-        cleaned = "\n".join(line for line in lines if not line.strip().startswith("```")).strip()
-    try:
-        parsed = json.loads(cleaned)
-        if isinstance(parsed, list):
-            return parsed
-    except json.JSONDecodeError:
-        pass
-    start = cleaned.find("[")
-    end = cleaned.rfind("]")
-    if start != -1 and end != -1 and end > start:
-        try:
-            parsed = json.loads(cleaned[start : end + 1])
-            if isinstance(parsed, list):
-                return parsed
-        except json.JSONDecodeError:
-            pass
-    return []

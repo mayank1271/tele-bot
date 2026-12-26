@@ -18,3 +18,4 @@ wheels/
 
 # Local document data and generated datasets
 data/
+credentials/
